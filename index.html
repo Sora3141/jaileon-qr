@@ -19,7 +19,8 @@ body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.55 "Zen Maru Got
 .app{max-width:640px;margin:0 auto;padding:20px 16px 40px;display:grid;gap:14px}
 h1{font-size:32px;line-height:1.05;margin:4px 0 0;font-weight:700}
 .sub{margin:6px 0 0;color:var(--mute)}
-.stage{position:relative;width:100%;aspect-ratio:1/1;max-height:72vh;margin:0 auto;touch-action:pan-y;cursor:pointer}
+.stage{position:relative;width:100%;aspect-ratio:1/1;max-height:72vh;margin:0 auto;touch-action:none;cursor:grab}
+.stage:active{cursor:grabbing}
 .stage canvas{position:absolute;inset:0;width:100%;height:100%;display:block}
 .loading{position:absolute;inset:0;display:grid;place-items:center;color:var(--mute)}
 .hint{justify-self:center;border:1px solid var(--line);background:var(--bg);color:var(--ink);border-radius:999px;padding:8px 18px;font:inherit;font-size:14px;min-height:44px;cursor:pointer}
@@ -32,7 +33,7 @@ button:focus-visible,input:focus-visible{outline:2px solid var(--acc);outline-of
 <main class="app">
   <header>
     <h1>ジャイレオンQR</h1>
-    <p class="sub">斜めから見るとジャイレオン。真上から見るとQRコード。</p>
+    <p class="sub">斜めから見るとジャイレオン。真上から見るとQRコード。ドラッグで好きな向きに回せる。</p>
   </header>
   <div class="stage" id="stage"><canvas id="cv"></canvas><div class="loading" id="loading">ブロックを積んでいます…</div></div>
   <button class="hint" id="hint" type="button">タップでQRコードに</button>
@@ -197,9 +198,11 @@ function rng(seed){return()=>{seed|=0;seed=seed+0x6D2B79F5|0;let t=Math.imul(see
 const renderer=new THREE.WebGLRenderer({canvas:$('cv'),antialias:true,alpha:true,preserveDrawingBuffer:true});
 renderer.setClearColor(0x000000,0);
 renderer.setPixelRatio(Math.min(devicePixelRatio,2));
-const scene=new THREE.Scene();
-scene.add(new THREE.HemisphereLight(0xffffff,0xc9bfae,0.62));
-const sun=new THREE.DirectionalLight(0xffffff,0.48); sun.position.set(0.55,1,0.35); scene.add(sun);
+const scene=new THREE.Scene(), pivot=new THREE.Group(), holder=new THREE.Group();
+scene.add(pivot); pivot.add(holder);
+// 照明も模型と一緒に回す（どの向きでも上面の色が変わらず、真上視点のQRの明るさも保たれる）
+pivot.add(new THREE.HemisphereLight(0xffffff,0xc9bfae,0.62));
+const sun=new THREE.DirectionalLight(0xffffff,0.48); sun.position.set(0.55,1,0.35); pivot.add(sun); pivot.add(sun.target);
 const camera=new THREE.OrthographicCamera(-1,1,1,-1,1,6000);
 let group=null;
 
@@ -259,49 +262,61 @@ function makeMesh(){
   items.forEach((it,i)=>{m.makeScale(it[3],it[4],it[5]);m.setPosition(it[0]-W/2,it[1],it[2]-W/2);mesh.setMatrixAt(i,m);
     col.set(it[6]); if(it[7]){const j=1+(rand()-0.5)*2*it[7];col.r=Math.min(1,col.r*j);col.g=Math.min(1,col.g*j);col.b=Math.min(1,col.b*j);} mesh.setColorAt(i,col);});
   g.add(mesh);
-  if(group){scene.remove(group);group.traverse(o=>{if(o.geometry)o.geometry.dispose();if(o.material)o.material.dispose();});}
-  group=g; scene.add(g);
+  if(group){holder.remove(group);group.traverse(o=>{if(o.geometry)o.geometry.dispose();if(o.material)o.material.dispose();});}
+  group=g; holder.add(g);
   model.painted=painted; model.paintedFace=paintedFace;
 }
 
-/* ---- カメラ ---- */
-const TH_ISO=58*Math.PI/180;
-let t=0, goal=0, phi=Math.PI/4, animStart=0, animFrom=0, zoom=1, tilt=0;
+/* ---- 向き：カメラは固定し、模型（照明ごと）をつかんで回す ---- */
+// pivot が回転、holder は回転の中心（体の中ほど）を原点に合わせる
+const qOf=(pitch,yaw)=>new THREE.Quaternion().setFromEuler(new THREE.Euler(pitch,yaw,0,'XYZ'));
+const Q_ISO=qOf(32*Math.PI/180,-Math.PI/4), Q_TOP=qOf(Math.PI/2,0);
+const qCur=Q_ISO.clone(), qFrom=new THREE.Quaternion(), qTo=new THREE.Quaternion();
+let qSaved=Q_ISO.clone(), topT=0, topFrom=0, goal=0, animStart=0, anim=false, zoom=1;
 const ease=x=>x<0.5?4*x*x*x:1-Math.pow(-2*x+2,3)/2;
+camera.position.set(0,0,2500); camera.up.set(0,1,0); camera.lookAt(0,0,0);
 function place(){
   if(!model) return;
-  const {W,H}=model, e=ease(t), cv=renderer.domElement, asp=cv.clientWidth/Math.max(1,cv.clientHeight);
-  const z=1+(zoom-1)*(1-e), th=(TH_ISO-tilt)+(0.0008-TH_ISO+tilt)*e, ph=phi*(1-e), ty=H*(0.3+0.62*(1-1/z))*(1-e);
-  const R=2500, st=Math.sin(th), ct=Math.cos(th);
-  camera.position.set(R*st*Math.sin(ph),ty+R*ct,R*st*Math.cos(ph));
-  camera.up.set(-ct*Math.sin(ph),st,-ct*Math.cos(ph));
-  camera.lookAt(0,ty,0);
-  const isoH=Math.max(W*0.6,W*0.74/asp), topH=Math.max(W*0.54,W*0.54/asp), h=(isoH+(topH-isoH)*e)/z;
+  const {W,H}=model, cv=renderer.domElement, asp=cv.clientWidth/Math.max(1,cv.clientHeight);
+  pivot.quaternion.copy(qCur);
+  holder.position.set(0,-H*0.3*(1-topT),0);
+  const z=1+(zoom-1)*(1-topT), isoH=Math.max(W*0.68,W*0.68/asp), topH=Math.max(W*0.54,W*0.54/asp), h=(isoH+(topH-isoH)*topT)/z;
   camera.left=-h*asp;camera.right=h*asp;camera.top=h;camera.bottom=-h;camera.updateProjectionMatrix();
 }
 function render(){place();renderer.render(scene,camera);}
 function tick(now){
-  const k=Math.min(1,(now-animStart)/1100);
-  t=animFrom+(goal-animFrom)*k; render();
-  if(k<1) requestAnimationFrame(tick);
+  const k=Math.min(1,(now-animStart)/1100), e=ease(k);
+  qCur.slerpQuaternions(qFrom,qTo,e); topT=topFrom+(goal-topFrom)*e; render();
+  if(k<1) requestAnimationFrame(tick); else anim=false;
 }
 function toggle(){
-  if(!model) return;
-  phi=Math.atan2(Math.sin(phi),Math.cos(phi));
-  goal=goal?0:1; animFrom=t; animStart=performance.now(); requestAnimationFrame(tick);
+  if(!model||anim) return;
+  if(goal===0) qSaved=qCur.clone();
+  qFrom.copy(qCur); qTo.copy(goal?qSaved:Q_TOP); topFrom=topT; goal=goal?0:1;
+  anim=true; animStart=performance.now(); requestAnimationFrame(tick);
   $('hint').textContent=goal?'タップでジャイレオンに戻る':'タップでQRコードに';
 }
 
-/* ---- 操作 ---- */
-const stage=$('stage');
-let down=null, dragged=false;
-stage.addEventListener('pointerdown',e=>{down={x:e.clientX};dragged=false;});
-stage.addEventListener('pointermove',e=>{if(!down)return;const dx=e.clientX-down.x;
-  if(Math.abs(dx)>5)dragged=true; if(dragged&&goal===0&&t===0){phi+=dx*0.008;down.x=e.clientX;render();}});
-stage.addEventListener('pointerup',()=>{if(down&&!dragged)toggle();down=null;});
-stage.addEventListener('pointercancel',()=>{down=null;});
+/* ---- 操作：ドラッグした方向に回る（上下左右どこまでも）、ホイール・2本指で拡大 ---- */
+const stage=$('stage'), pts=new Map(), AX_X=new THREE.Vector3(1,0,0), AX_Y=new THREE.Vector3(0,1,0), dq=new THREE.Quaternion();
+let dragged=false, pinch=0;
+stage.addEventListener('pointerdown',e=>{stage.setPointerCapture(e.pointerId);pts.set(e.pointerId,{x:e.clientX,y:e.clientY});if(pts.size===1)dragged=false;else dragged=true;});
+stage.addEventListener('pointermove',e=>{
+  const p=pts.get(e.pointerId); if(!p) return;
+  const dx=e.clientX-p.x, dy=e.clientY-p.y;
+  if(pts.size>=2){p.x=e.clientX;p.y=e.clientY;const [a,b]=[...pts.values()],d=Math.hypot(a.x-b.x,a.y-b.y);
+    if(pinch&&goal===0){zoom=Math.min(3.5,Math.max(1,zoom*d/pinch));render();} pinch=d; return;}
+  if(!dragged&&Math.hypot(dx,dy)<5) return;
+  dragged=true; p.x=e.clientX; p.y=e.clientY;
+  if(anim) return;
+  const s=Math.PI/Math.max(240,stage.clientWidth*0.6);   // 画面幅の6割ドラッグで半回転
+  qCur.premultiply(dq.setFromAxisAngle(AX_Y,dx*s)).premultiply(dq.setFromAxisAngle(AX_X,dy*s)).normalize();
+  render();
+});
+const up=e=>{if(!pts.delete(e.pointerId))return;if(pts.size<2)pinch=0;if(pts.size===0&&!dragged&&e.type==='pointerup')toggle();};
+stage.addEventListener('pointerup',up); stage.addEventListener('pointercancel',up);
 $('hint').addEventListener('click',toggle);
-stage.addEventListener('wheel',e=>{if(goal!==0||t!==0)return;e.preventDefault();zoom=Math.min(3.5,Math.max(1,zoom*Math.exp(-e.deltaY*0.0015)));render();},{passive:false});
+stage.addEventListener('wheel',e=>{if(goal!==0||anim)return;e.preventDefault();zoom=Math.min(3.5,Math.max(1,zoom*Math.exp(-e.deltaY*0.0015)));render();},{passive:false});
 function rebuild(text){
   $('loading').style.display='grid';
   setTimeout(()=>{
@@ -312,7 +327,7 @@ function rebuild(text){
 $('form').addEventListener('submit',e=>{e.preventDefault();rebuild($('url').value.trim());});
 const ro=new ResizeObserver(()=>{renderer.setSize(stage.clientWidth,stage.clientHeight,false);render();});
 ro.observe(stage);
-window.__jl={toggle,render,get model(){return model;},view(z,p,tl){zoom=z;phi=p;tilt=tl||0;render();}};
+window.__jl={toggle,render,get model(){return model;},view(z,yaw,pitch){zoom=z;qCur.copy(qOf(pitch,yaw));render();}};
 rebuild($('url').value);
 }
 </script>
