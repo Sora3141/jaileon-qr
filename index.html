@@ -1,0 +1,320 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>ジャイレオンQR</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Zen+Maru+Gothic:wght@500;700&display=swap" rel="stylesheet">
+<style>
+/* VOICE: やさしく、少しいたずらっぽい。種明かしの一発芸。
+   IDEA: 卓上のジオラマ。横から見るとキャラ、真上から見ると印刷物のQR。
+   PICTURE: ブロックのジャイレオンが立つ箱庭そのもの。画面の主役。
+   COLOUR and TYPE: 白地に、ジャイレオンの縞の紺を差し色。Zen Maru Gothic。
+   LAYOUT: 1列。題、箱庭、操作の順。 */
+:root{color-scheme:light dark;--bg:light-dark(#ffffff,#12161d);--ink:light-dark(#1d2230,#e9ecf3);--mute:light-dark(#646b7b,#9aa3b5);--line:light-dark(#dfe2ea,#2b3240);--acc:light-dark(#27378f,#9fb0ff);--accInk:light-dark(#fff,#12161d);--chip:light-dark(#f1f3f8,#1d2330)}
+:root[data-theme=light]{color-scheme:light}:root[data-theme=dark]{color-scheme:dark}
+*{box-sizing:border-box;min-width:0}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.55 "Zen Maru Gothic",system-ui,sans-serif;overflow-x:clip}
+.app{max-width:640px;margin:0 auto;padding:20px 16px 40px;display:grid;gap:14px}
+h1{font-size:32px;line-height:1.05;margin:4px 0 0;font-weight:700}
+.sub{margin:6px 0 0;color:var(--mute)}
+.stage{position:relative;width:100%;aspect-ratio:1/1;max-height:72vh;margin:0 auto;touch-action:pan-y;cursor:pointer}
+.stage canvas{position:absolute;inset:0;width:100%;height:100%;display:block}
+.loading{position:absolute;inset:0;display:grid;place-items:center;color:var(--mute)}
+.hint{justify-self:center;border:1px solid var(--line);background:var(--bg);color:var(--ink);border-radius:999px;padding:8px 18px;font:inherit;font-size:14px;min-height:44px;cursor:pointer}
+.row{display:flex;gap:8px}
+.row input{flex:1;font:inherit;font-size:16px;padding:10px 14px;border:1px solid var(--line);border-radius:12px;background:var(--bg);color:var(--ink);min-height:44px}
+button:focus-visible,input:focus-visible{outline:2px solid var(--acc);outline-offset:2px}
+</style>
+</head>
+<body>
+<main class="app">
+  <header>
+    <h1>ジャイレオンQR</h1>
+    <p class="sub">斜めから見るとジャイレオン。真上から見るとQRコード。</p>
+  </header>
+  <div class="stage" id="stage"><canvas id="cv"></canvas><div class="loading" id="loading">ブロックを積んでいます…</div></div>
+  <button class="hint" id="hint" type="button">タップでQRコードに</button>
+  <form class="row" id="form">
+    <input id="url" type="url" value="https://www.jaist.ac.jp/" aria-label="QRコードに入れるURL（エンターで作り直す）" enterkeyhint="go" required>
+  </form>
+</main>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/qrcode-generator@1.4.4/qrcode.js"></script>
+<script>
+{
+const $ = id => document.getElementById(id);
+const K = 4, Q = 2;                 // 1マスを K×K ブロック、余白 Q マス
+const NAVY = '#27378f';
+const theme = {body:'#b9dc8f'}, reduce = true;
+const P = {body:1, belly:2, stripe:3, cap:4, tassel:5, bow:6, eye:7, pupil:8, cheek:9, mouth:10};
+// [ふだんの色, 白マス用, 黒マス用]
+function palette(){
+  const b = theme.body;
+  return {1:[b,b,NAVY], 2:['#f8f6ee','#f8f6ee',NAVY], 3:[NAVY,b,NAVY], 4:['#24242a','#efe3b0','#24242a'],
+    5:['#e8b93c','#f6d679','#6b4d0f'], 6:['#ea6f96','#f7bccd','#8a1f45'], 7:['#ffffff','#ffffff','#16161a'],
+    8:['#16161a','#ffffff','#16161a'], 9:['#f4a2a6','#f7c0c0',NAVY], 10:['#3a2a2a',b,'#3a2a2a']};
+}
+
+/* ---- ジャイレオンの形（距離関数、単位は身長≒90） ---- */
+const len = (x,y,z) => Math.sqrt(x*x+y*y+z*z);
+function ell(x,y,z,cx,cy,cz,rx,ry,rz){const a=(x-cx)/rx,b=(y-cy)/ry,c=(z-cz)/rz;return (Math.sqrt(a*a+b*b+c*c)-1)*Math.min(rx,ry,rz);}
+function cap(x,y,z,a,b,r){
+  const bx=b[0]-a[0],by=b[1]-a[1],bz=b[2]-a[2],px=x-a[0],py=y-a[1],pz=z-a[2];
+  let h=(px*bx+py*by+pz*bz)/(bx*bx+by*by+bz*bz); h=Math.max(0,Math.min(1,h));
+  const rr=Array.isArray(r)?r[0]+(r[1]-r[0])*h:r;
+  return len(px-bx*h,py-by*h,pz-bz*h)-rr;
+}
+function smin(a,b,k){const h=Math.max(k-Math.abs(a-b),0)/k;return Math.min(a,b)-h*h*k*0.25;}
+const TAIL = [];
+for(let i=0;i<=12;i++){const t=i/12,s=1-t;TAIL.push([0,s*s*16+2*s*t*7+t*t*9,s*s*-14+2*s*t*-26+t*t*-38,5.5-2.3*t]);}
+for(let i=1;i<=44;i++){const s=i/44,a=s*2.2*Math.PI,R=11-8.4*s;TAIL.push([0,20-R*Math.cos(a),-38-R*Math.sin(a),3.2-1.7*s]);}
+function tailD(x,y,z){let d=99;for(let i=0;i<TAIL.length-1;i++){const a=TAIL[i],b=TAIL[i+1];d=Math.min(d,cap(x,y,z,a,b,[a[3],b[3]]));}return d;}
+
+const NECK=[[0.5,73],[-1.5,66],[-5,61.5],[-10,60.5]];
+function segD2(px,py,pts){let d=99;for(let i=0;i<pts.length-1;i++){const[ax,ay]=pts[i],[bx,by]=pts[i+1],dx=bx-ax,dy=by-ay;
+  let h=((px-ax)*dx+(py-ay)*dy)/(dx*dx+dy*dy);h=Math.max(0,Math.min(1,h));d=Math.min(d,Math.hypot(px-ax-dx*h,py-ay-dy*h));}return d;}
+function part(x,y,z){
+  const ax=Math.abs(x);
+  let tr=ell(x,y,z,0,28,-1,20,20,17);
+  tr=smin(tr,ell(x,y,z,0,46,-1,16,16,14),8);
+  tr=smin(tr,ell(x,y,z,0,58,0,13,10,12),6);
+  let hd=ell(x,y,z,0,70,1,13,12,13);
+  hd=smin(hd,ell(x,y,z,0,67,13.5,10,7.8,12.5),5);
+  hd=smin(hd,ell(x,y,z,0,75,-10,5,9,7),3);
+  tr=smin(tr,hd,5);
+  const arm=Math.min(cap(ax,y,z,[15,50,2],[19,40,5],3.6),cap(ax,y,z,[19,40,5],[18,32,8],3.3),ell(ax,y,z,18,31,9,4.2,4.2,4.2));
+  const leg=Math.min(cap(ax,y,z,[9,15,0],[10,4,1],5),ell(ax,y,z,10,2.4,5,6,2.6,8));
+  const tl=z<-8?tailD(x,y,z):99;
+  let d=smin(tr,arm,1.5); d=smin(d,leg,2.5); d=smin(d,tl,3);
+  // 角帽・房・リボン・目
+  const zc=z+1, U=(x+zc)/Math.SQRT2, V=(x-zc)/Math.SQRT2;
+  const dCap=Math.min(Math.max(Math.hypot(x,zc)-9.5,Math.abs(y-81.5)-3.5),Math.max(Math.abs(U)-13,Math.abs(V)-13,Math.abs(y-86)-1));
+  const dTas=Math.min(ell(x,y,z,0,87.4,-1,1.7,1.7,1.7),cap(x,y,z,[0,87.2,-1],[18,86.8,-1],0.9),cap(x,y,z,[18,86.8,-1],[18,79,-1],0.9),cap(x,y,z,[18,79,-1],[18,73.5,-1],[1.4,2.1]));
+  let dBow=99;
+  if(z<-15&&z>-27){dBow=Math.min(ell(ax,y,z,7,13,-21,5,3.8,2.4),ell(x,y,z,0,16.5,-21,2.6,2.6,2.6));if(Math.abs(z+21)<1.6&&tl<1)dBow=-1;}
+  const dEye=ell(ax,y,z,9.5,73,8,5,5,5);
+  if(Math.min(d,dCap,dTas,dBow,dEye)>0) return 0;
+  if(dCap<=0) return P.cap;
+  if(dTas<=0) return P.tassel;
+  if(dBow<=0) return P.bow;
+  if(dEye<=0){
+    // 目：前やや外向きの黒目と、光の点
+    if(len(ax-(9.5+2.35),y-(73+1.65),z-(8+3.8))<1.35) return P.eye;
+    return len(ax-(9.5+1.75),y-73.3,z-(8+2.65))<2.9?P.pupil:P.eye;
+  }
+  if(len(ax-12,y-67.5,z-3)<3.1) return P.cheek;
+  if(z>5&&ax<11.5&&Math.abs(y-(62.8+0.018*x*x))<0.75) return P.mouth;
+  // 目の後ろから首へ下りる紺の線
+  if(ax>6&&y>56&&y<76&&segD2(z,y,NECK)<1.1) return P.stripe;
+  if(z>3&&y<56&&(x/14)**2+((y-34)/22)**2<1&&tr<arm&&tr<leg) return P.belly;
+  if(z<4&&y>36&&y<71&&tr<=Math.min(arm,leg,tl)+0.5){for(const c of [41,51,61]) if(Math.abs(y-(c-0.35*z))<2.3) return P.stripe;}
+  return P.body;
+}
+
+/* ---- 組み立て ---- */
+let model = null;   // {qr,n,W,H,occ}
+function voxelize(text){
+  const qr=qrcode(0,'H'); qr.addData(text); qr.make();
+  const n=qr.getModuleCount(), M=n+2*Q, W=M*K, u=n*K*0.0107, H=Math.ceil(92*u)+2;
+  const occ=new Uint8Array(W*W*H);
+  for(let Y=1;Y<H;Y++){const y=(Y-0.5)/u;
+    for(let Z=0;Z<W;Z++){const z=(Z+0.5-W/2)/u-15.5; if(z<-57||z>27) continue;
+      for(let X=0;X<W;X++){const x=(X+0.5-W/2)/u; if(Math.abs(x)>25) continue;
+        const p=part(x,y,z); if(p) occ[(Y*W+Z)*W+X]=p;}}}
+  const top=new Int16Array(W*W).fill(-1), tpart=new Uint8Array(W*W);
+  for(let Z=0;Z<W;Z++)for(let X=0;X<W;X++)for(let Y=H-1;Y>0;Y--){const p=occ[(Y*W+Z)*W+X];if(p){top[Z*W+X]=Y;tpart[Z*W+X]=p;break;}}
+  // 顔（頭の前側）の塗り替えは4倍重く数える
+  const tw=new Float32Array(W*W);
+  for(let Z=0;Z<W;Z++)for(let X=0;X<W;X++){const Y=top[Z*W+X];if(Y<0)continue;const p=tpart[Z*W+X];
+    tw[Z*W+X]=((Y-0.5)/u>58&&(Z+0.5-W/2)/u-15.5>0&&p!==P.cap&&p!==P.tassel)?4:1;}
+  const m={qr,n,W,H,occ,top,tpart,tw};
+  optimize(m);
+  return m;
+}
+
+/* ---- 模様を減らす：並べ方8通り×向き4通りと、誤り訂正で塗らない単位を選ぶ ---- */
+// 元の色が はっきり明るい(1)／はっきり暗い(2)／どちらとも言えない(0=必ず塗る)
+const CLS={1:1,2:1,7:1,9:1,3:2,4:2,8:2,10:2,5:0,6:0};
+const ALIGN=[null,[],[6,18],[6,22],[6,26],[6,30],[6,34],[6,22,38]];
+const RSH=[null,[[1,26,9]],[[1,44,16]],[[2,35,13]],[[4,25,9]],[[2,33,11],[2,34,12]],[[4,43,15]],[[4,39,13],[1,40,14]]];
+const MASKS=[(r,c)=>(r+c)%2==0,(r,c)=>r%2==0,(r,c)=>c%3==0,(r,c)=>(r+c)%3==0,(r,c)=>(Math.floor(r/2)+Math.floor(c/3))%2==0,
+  (r,c)=>(r*c)%2+(r*c)%3==0,(r,c)=>((r*c)%2+(r*c)%3)%2==0,(r,c)=>((r+c)%2+(r*c)%3)%2==0];
+const BUDGET=0.5;   // 直せる上限の何割まで使うか
+function fmtBits(mask){const d=(2<<3)|mask;let v=d<<10;for(let i=14;i>=10;i--)if(v>>i&1)v^=0x537<<(i-10);return((d<<10)|v)^0x5412;}
+function fmtPos(n,i){return[i<6?[i,8]:i<8?[i+1,8]:[n-15+i,8], i<8?[8,n-i-1]:i<9?[8,15-i]:[8,14-i]];}
+function optimize(m){
+  const {qr,n,W,top,tpart}=m, v=(n-17)/4, N=n*n;
+  const base=new Uint8Array(N); for(let r=0;r<n;r++)for(let c=0;c<n;c++)base[r*n+c]=qr.isDark(r,c)?1:0;
+  // 各マスにかかるジャイレオンの上面：明るい・暗い・どちらでもない の数
+  const SL=new Float64Array(N),SD=new Float64Array(N),SA=new Float64Array(N);
+  for(let Z=0;Z<W;Z++)for(let X=0;X<W;X++){if(top[Z*W+X]<0)continue;const r=Math.floor(Z/K)-Q,c=Math.floor(X/K)-Q;if(r<0||c<0||r>=n||c>=n)continue;
+    const k=CLS[tpart[Z*W+X]];(k===1?SL:k===2?SD:SA)[r*n+c]+=m.tw[Z*W+X];}
+  const costOf=(mat)=>{let s=0;for(let i=0;i<N;i++)s+=(mat[i]?SL[i]:SD[i])+SA[i];return s;};
+  m.base=base; m.naive=costOf(base); m.mat=base; m.free=null; m.best=m.naive;
+  if(!(v>=1&&v<=7)) return;
+  // 機能パターン（目印・タイミング・形式情報など）は必ず正しく
+  const f=new Uint8Array(N), set=(r,c)=>{if(r>=0&&c>=0&&r<n&&c<n)f[r*n+c]=1;};
+  for(const[r0,c0]of[[0,0],[0,n-7],[n-7,0]])for(let r=-1;r<=7;r++)for(let c=-1;c<=7;c++)set(r0+r,c0+c);
+  const A=ALIGN[v];for(const r of A)for(const c of A){if(f[r*n+c])continue;for(let a=-2;a<=2;a++)for(let b=-2;b<=2;b++)set(r+a,c+b);}
+  for(let i=0;i<n;i++){set(6,i);set(i,6);}
+  for(let i=0;i<9;i++){set(8,i);set(i,8);}for(let i=0;i<8;i++){set(8,n-1-i);set(n-1-i,8);}
+  if(v>=7)for(let i=0;i<6;i++)for(let j=0;j<3;j++){set(i,n-11+j);set(n-11+j,i);}
+  // ブロック構成と、各マスがどの文字単位(コードワード)に入るか
+  const blocks=[];for(const[cnt,tot,dat]of RSH[v])for(let i=0;i<cnt;i++)blocks.push({d:dat,e:tot-dat});
+  const seq=[],maxD=Math.max(...blocks.map(b=>b.d)),E=blocks[0].e;
+  for(let i=0;i<maxD;i++)blocks.forEach((b,j)=>{if(i<b.d)seq.push(j);});
+  for(let i=0;i<E;i++)blocks.forEach((b,j)=>seq.push(j));
+  const cw=new Int16Array(N).fill(-1);let bit=0;
+  for(let right=n-1;right>=1;right-=2){if(right===6)right=5;const upward=((right+1)&2)===0;
+    for(let k=0;k<n;k++){const r=upward?n-1-k:k;for(let j=0;j<2;j++){const c=right-j;if(f[r*n+c])continue;const w=bit>>3;cw[r*n+c]=w<seq.length?w:-2;bit++;}}}
+  // ライブラリが選んだ並べ方を形式情報から読み取る
+  let m0=-1;for(let k=0;k<8&&m0<0;k++){const b=fmtBits(k);let ok=true;for(let i=0;i<15&&ok;i++){const[p]=fmtPos(n,i);if(base[p[0]*n+p[1]]!==((b>>i)&1))ok=false;}if(ok)m0=k;}
+  if(m0<0) return;
+  const budget=Math.floor(E/2*BUDGET);
+  let best=null;
+  for(let k=0;k<8;k++){
+    const mat=base.slice();
+    for(let r=0;r<n;r++)for(let c=0;c<n;c++){const i=r*n+c;if(!f[i]&&MASKS[m0](r,c)!==MASKS[k](r,c))mat[i]^=1;}
+    const b=fmtBits(k);for(let i=0;i<15;i++)for(const p of fmtPos(n,i))mat[p[0]*n+p[1]]=(b>>i)&1;
+    for(let rot=0;rot<4;rot++){
+      // 向きを変える（鏡写しにはしない）
+      const R=new Uint8Array(N),C=new Int16Array(N);
+      for(let r=0;r<n;r++)for(let c=0;c<n;c++){let rr=r,cc=c;for(let t=0;t<rot;t++){const tmp=rr;rr=n-1-cc;cc=tmp;}R[r*n+c]=mat[rr*n+cc];C[r*n+c]=cw[rr*n+cc];}
+      const save=new Float64Array(seq.length);let total=0,freeR=0;
+      for(let i=0;i<N;i++){const wrong=R[i]?SL[i]:SD[i];total+=wrong+SA[i];if(C[i]>=0)save[C[i]]+=wrong;else if(C[i]===-2)freeR+=wrong;}
+      const left=blocks.map(()=>budget),freed=new Uint8Array(seq.length);
+      [...save.keys()].sort((a,b)=>save[b]-save[a]).forEach(w=>{if(save[w]>0&&left[seq[w]]>0){left[seq[w]]--;freed[w]=1;total-=save[w];}});
+      total-=freeR;
+      if(!best||total<best.total){const free=new Uint8Array(N);for(let i=0;i<N;i++)free[i]=C[i]===-2||(C[i]>=0&&freed[C[i]])?1:0;best={total,mat:R,free,mask:k,rot};}
+    }
+  }
+  Object.assign(m,{mat:best.mat,free:best.free,best:best.total,mask:best.mask,rot:best.rot});
+}
+function rng(seed){return()=>{seed|=0;seed=seed+0x6D2B79F5|0;let t=Math.imul(seed^seed>>>15,1|seed);t=t+Math.imul(t^t>>>7,61|t)^t;return((t^t>>>14)>>>0)/4294967296;};}
+
+const renderer=new THREE.WebGLRenderer({canvas:$('cv'),antialias:true,alpha:true,preserveDrawingBuffer:true});
+renderer.setClearColor(0x000000,0);
+renderer.setPixelRatio(Math.min(devicePixelRatio,2));
+const scene=new THREE.Scene();
+scene.add(new THREE.HemisphereLight(0xffffff,0xc9bfae,0.62));
+const sun=new THREE.DirectionalLight(0xffffff,0.48); sun.position.set(0.55,1,0.35); scene.add(sun);
+const camera=new THREE.OrthographicCamera(-1,1,1,-1,1,6000);
+let group=null;
+
+function makeMesh(){
+  const {n,W,H,occ}=model, pal=palette(), rand=rng(7);
+  const mat=reduce?model.mat:model.base, free=reduce?model.free:null;
+  const at=(X,Y,Z)=>(Y<0||Y>=H||X<0||X>=W||Z<0||Z>=W)?0:occ[(Y*W+Z)*W+X];
+  const mod=(X,Z)=>{const r=Math.floor(Z/K)-Q,c=Math.floor(X/K)-Q;return r>=0&&c>=0&&r<n&&c<n?r*n+c:-1;};
+  const dark=(X,Z)=>{const i=mod(X,Z);return i>=0&&mat[i]===1;};
+  let painted=0, paintedFace=0;
+  const items=[];  // [x,y,z,sx,sy,sz,color,jitter]
+  const M=n+2*Q;
+  // 草むら：濃いマス＝暗い土＋濃い緑の長い葉、薄いマス＝砂＋枯れ草色の短い草と白い花
+  const clump=(X,Z)=>0.5+0.28*Math.sin(X*0.37+Z*0.11)*Math.cos(Z*0.29-X*0.13)+0.22*Math.sin((X-Z)*0.19+1.3);
+  const free1=(X,Z,h)=>{let k=0;while(k<h&&!at(X,1+k,Z))k++;return k;};   // ジャイレオンに当たるまでの高さ
+  const blade=(X,Z,h,cols,w)=>{
+    h=free1(X,Z,h); if(h<1) return;
+    const ox=(rand()-0.5)*0.4, oz=(rand()-0.5)*0.4, tx=ox+(rand()-0.5)*0.35, tz=oz+(rand()-0.5)*0.35;
+    const cut=[0,Math.max(1,Math.round(h*0.45)),Math.max(1,Math.round(h*0.8)),h];
+    for(let s=0;s<3;s++){const y0=cut[s],y1=Math.max(cut[s+1],y0+(s===2?0:0));if(y1<=y0)continue;
+      const f=s/2, px=ox+(tx-ox)*f, pz=oz+(tz-oz)*f, ww=w*(1-0.28*s);
+      items.push([X+0.5+px,1+(y0+y1)/2,Z+0.5+pz,ww,y1-y0,ww,cols[s],s===2?0.02:0.06]);}
+  };
+  // 上から見える色（葉先・土／枯れ草の先・砂・花）は、マスの中でほぼ同じ明るさにそろえる（読み取りの白黒判定を乱さない）
+  const GREEN=['#1b3820','#25542d','#2b5d33'], STRAW=['#d4caa2','#e0d8bc','#e9e2cd'], FLOWER=['#f1ead2','#efe6c4','#f0e2dc'];
+  for(let r=0;r<M;r++)for(let c=0;c<M;c++){
+    const dk=dark(c*K,r*K);
+    items.push([c*K+K/2,0.5,r*K+K/2,K,1,K,dk?'#2a5a32':'#eae3d0',0.01]);
+    for(let dz=0;dz<K;dz++)for(let dx=0;dx<K;dx++){const X=c*K+dx,Z=r*K+dz,n0=clump(X,Z);
+      if(dk){ if(rand()<0.9) blade(X,Z,Math.round(3+n0*6+rand()*3),GREEN,0.55); }
+      else{
+        const q=rand();
+        if(q<0.05){ const h=free1(X,Z,2+Math.floor(rand()*2)); if(h>0){items.push([X+0.5,1+h/2,Z+0.5,0.2,h,0.2,'#d8d6b0',0]);
+          const fy=1+h; if(!at(X,fy,Z)) items.push([X+0.5,fy+0.35,Z+0.5,0.75,0.7,0.75,FLOWER[Math.floor(rand()*3)],0]);}}
+        else if(q<0.05+0.3*n0) blade(X,Z,1+Math.floor(rand()*3),STRAW,0.45);
+      }}
+  }
+  for(let Z=0;Z<W;Z++)for(let X=0;X<W;X++){
+    let top=-1; for(let Y=H-1;Y>0;Y--) if(at(X,Y,Z)){top=Y;break;}
+    if(top<0) continue;
+    const dk=dark(X,Z), mi=mod(X,Z);
+    for(let Y=1;Y<=top;Y++){const p=at(X,Y,Z); if(!p) continue;
+      if(Y!==top&&at(X+1,Y,Z)&&at(X-1,Y,Z)&&at(X,Y,Z+1)&&at(X,Y,Z-1)&&at(X,Y+1,Z)&&(Y===1||at(X,Y-1,Z))) continue;
+      let col=pal[p][0];
+      if(Y===top){
+        const k=CLS[p], ok=k===(dk?2:1);
+        if(!(ok||(free&&mi>=0&&free[mi]&&k)||(k&&mi<0&&k===1))) {col=pal[p][dk?2:1];painted++;if(model.tw[Z*W+X]>1)paintedFace++;}
+      }
+      items.push([X+0.5,Y+0.5,Z+0.5,1,1,1,col,(p===P.eye||p===P.pupil)?0:0.03]);
+    }
+  }
+  const g=new THREE.Group();
+  const base=new THREE.Mesh(new THREE.BoxGeometry(W,6,W),new THREE.MeshLambertMaterial({color:0xd6cfc1}));
+  base.position.y=-3; g.add(base);
+  const mesh=new THREE.InstancedMesh(new THREE.BoxGeometry(1,1,1),new THREE.MeshLambertMaterial(),items.length);
+  const m=new THREE.Matrix4(), col=new THREE.Color();
+  items.forEach((it,i)=>{m.makeScale(it[3],it[4],it[5]);m.setPosition(it[0]-W/2,it[1],it[2]-W/2);mesh.setMatrixAt(i,m);
+    col.set(it[6]); if(it[7]){const j=1+(rand()-0.5)*2*it[7];col.r=Math.min(1,col.r*j);col.g=Math.min(1,col.g*j);col.b=Math.min(1,col.b*j);} mesh.setColorAt(i,col);});
+  g.add(mesh);
+  if(group){scene.remove(group);group.traverse(o=>{if(o.geometry)o.geometry.dispose();if(o.material)o.material.dispose();});}
+  group=g; scene.add(g);
+  model.painted=painted; model.paintedFace=paintedFace;
+}
+
+/* ---- カメラ ---- */
+const TH_ISO=58*Math.PI/180;
+let t=0, goal=0, phi=Math.PI/4, animStart=0, animFrom=0, zoom=1, tilt=0;
+const ease=x=>x<0.5?4*x*x*x:1-Math.pow(-2*x+2,3)/2;
+function place(){
+  if(!model) return;
+  const {W,H}=model, e=ease(t), cv=renderer.domElement, asp=cv.clientWidth/Math.max(1,cv.clientHeight);
+  const z=1+(zoom-1)*(1-e), th=(TH_ISO-tilt)+(0.0008-TH_ISO+tilt)*e, ph=phi*(1-e), ty=H*(0.3+0.62*(1-1/z))*(1-e);
+  const R=2500, st=Math.sin(th), ct=Math.cos(th);
+  camera.position.set(R*st*Math.sin(ph),ty+R*ct,R*st*Math.cos(ph));
+  camera.up.set(-ct*Math.sin(ph),st,-ct*Math.cos(ph));
+  camera.lookAt(0,ty,0);
+  const isoH=Math.max(W*0.6,W*0.74/asp), topH=Math.max(W*0.54,W*0.54/asp), h=(isoH+(topH-isoH)*e)/z;
+  camera.left=-h*asp;camera.right=h*asp;camera.top=h;camera.bottom=-h;camera.updateProjectionMatrix();
+}
+function render(){place();renderer.render(scene,camera);}
+function tick(now){
+  const k=Math.min(1,(now-animStart)/1100);
+  t=animFrom+(goal-animFrom)*k; render();
+  if(k<1) requestAnimationFrame(tick);
+}
+function toggle(){
+  if(!model) return;
+  phi=Math.atan2(Math.sin(phi),Math.cos(phi));
+  goal=goal?0:1; animFrom=t; animStart=performance.now(); requestAnimationFrame(tick);
+  $('hint').textContent=goal?'タップでジャイレオンに戻る':'タップでQRコードに';
+}
+
+/* ---- 操作 ---- */
+const stage=$('stage');
+let down=null, dragged=false;
+stage.addEventListener('pointerdown',e=>{down={x:e.clientX};dragged=false;});
+stage.addEventListener('pointermove',e=>{if(!down)return;const dx=e.clientX-down.x;
+  if(Math.abs(dx)>5)dragged=true; if(dragged&&goal===0&&t===0){phi+=dx*0.008;down.x=e.clientX;render();}});
+stage.addEventListener('pointerup',()=>{if(down&&!dragged)toggle();down=null;});
+stage.addEventListener('pointercancel',()=>{down=null;});
+$('hint').addEventListener('click',toggle);
+stage.addEventListener('wheel',e=>{if(goal!==0||t!==0)return;e.preventDefault();zoom=Math.min(3.5,Math.max(1,zoom*Math.exp(-e.deltaY*0.0015)));render();},{passive:false});
+function rebuild(text){
+  $('loading').style.display='grid';
+  setTimeout(()=>{
+    try{model=voxelize(text);}catch(err){$('loading').textContent='このURLは長すぎてQRコードにできない';return;}
+    makeMesh();$('loading').style.display='none';render();
+  },30);
+}
+$('form').addEventListener('submit',e=>{e.preventDefault();rebuild($('url').value.trim());});
+const ro=new ResizeObserver(()=>{renderer.setSize(stage.clientWidth,stage.clientHeight,false);render();});
+ro.observe(stage);
+window.__jl={toggle,render,get model(){return model;},view(z,p,tl){zoom=z;phi=p;tilt=tl||0;render();}};
+rebuild($('url').value);
+}
+</script>
+</body>
+</html>
